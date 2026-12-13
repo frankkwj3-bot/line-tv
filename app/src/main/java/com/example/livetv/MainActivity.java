@@ -1,0 +1,361 @@
+package com.example.livetv;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+
+public class MainActivity extends Activity {
+
+    // ===================== 设置区 =====================
+    /** 无上师电视台 YouTube 直播频道 (Live SupremeMasterTV) */
+    static final String CHANNEL_ID = "UC2dULJJ_G6TTNjsunSxP7ag";
+    // =================================================
+
+    static final String ORIGIN = "https://livetv.local";
+    static final String FALLBACK_URL = "https://m.youtube.com/channel/" + CHANNEL_ID + "/live";
+
+    static final long CHECK_EVERY_MS = 30000;   // 每 30 秒检查一次
+    static final long STALL_LIMIT_MS = 90000;   // 超过 90 秒没在播放就重新载入
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private FrameLayout root;
+    private WebView web;
+    private View customView;
+
+    private boolean fallback = false;   // true = 改用 YouTube 手机网页播放
+    private int embedFails = 0;
+    private int fallbackStalls = 0;
+    private long lastPlaying;
+
+    private int backTaps = 0;
+    private long firstBackTap = 0;
+
+    // ---------- 生命周期 ----------
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        web = new WebView(this);
+        web.setBackgroundColor(Color.BLACK);
+        web.setFocusable(false);   // 遥控器方向键不会点到网页上的东西
+        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+
+        setupWebView();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        loadPlayer();
+        handler.removeCallbacks(watchdog);
+        handler.postDelayed(watchdog, CHECK_EVERY_MS);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+        web.onResume();
+    }
+
+    @Override
+    protected void onStop() {
+        // 离开画面（例如进入设置）时停止播放，回来时重新载入
+        handler.removeCallbacksAndMessages(null);
+        web.loadUrl("about:blank");
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        if (web != null) {
+            root.removeView(web);
+            web.destroy();
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    // ---------- WebView ----------
+
+    private void setupWebView() {
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);   // 允许有声自动播放
+        s.setSupportMultipleWindows(false);             // 不开新窗口
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+
+        web.addJavascriptInterface(new Bridge(), "Android");
+
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return blockNavigation(url);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return blockNavigation(request.getUrl().toString());
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                // 网络断线：10 秒后重试
+                scheduleReload(10000);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (fallback) view.evaluateJavascript(FULLSCREEN_JS, null);
+            }
+        });
+
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public Bitmap getDefaultVideoPoster() {
+                // 去掉部分电视上的灰色播放图标
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                customView = view;
+                root.addView(view, new FrameLayout.LayoutParams(-1, -1));
+            }
+
+            @Override
+            public void onHideCustomView() {
+                if (customView != null) {
+                    root.removeView(customView);
+                    customView = null;
+                }
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                request.deny();
+            }
+        });
+    }
+
+    /** 只允许停留在 YouTube，点到其他链接一律挡下，不会跳走 */
+    private boolean blockNavigation(String url) {
+        if (!fallback) return true;   // 嵌入播放模式：完全不允许换页
+        Uri u = Uri.parse(url);
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase();
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+        boolean ok = scheme.startsWith("http")
+                && (host.equals("youtube.com") || host.endsWith(".youtube.com")
+                || host.endsWith(".google.com"));
+        return !ok;
+    }
+
+    private void loadPlayer() {
+        handler.removeCallbacks(reloadTask);
+        lastPlaying = SystemClock.elapsedRealtime();
+        if (embedFails >= 2) {
+            loadFallback();
+            return;
+        }
+        fallback = false;
+        String html = readAsset("player.html")
+                .replace("__CHANNEL__", CHANNEL_ID)
+                .replace("__ORIGIN__", ORIGIN);
+        web.loadDataWithBaseURL(ORIGIN + "/", html, "text/html", "utf-8", null);
+    }
+
+    private void loadFallback() {
+        fallback = true;
+        fallbackStalls = 0;
+        lastPlaying = SystemClock.elapsedRealtime();
+        web.loadUrl(FALLBACK_URL);
+    }
+
+    private final Runnable reloadTask = new Runnable() {
+        @Override
+        public void run() {
+            loadPlayer();
+        }
+    };
+
+    private void scheduleReload(long delayMs) {
+        handler.removeCallbacks(reloadTask);
+        handler.postDelayed(reloadTask, delayMs);
+    }
+
+    // ---------- 看门狗：卡住、断线、直播中断时自动恢复 ----------
+
+    static final String CHECK_JS =
+            "(function(){var v=document.querySelector('video');"
+            + "if(!v)return '0';"
+            + "if(v.paused){try{v.play();}catch(e){}return '0';}"
+            + "return '1';})()";
+
+    static final String FULLSCREEN_JS =
+            "(function(){var s=document.createElement('style');"
+            + "s.textContent='video{position:fixed!important;top:0!important;left:0!important;"
+            + "width:100vw!important;height:100vh!important;z-index:2147483647!important;"
+            + "background:#000!important;object-fit:contain!important}';"
+            + "document.head.appendChild(s);})()";
+
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!fallback) {
+                if (SystemClock.elapsedRealtime() - lastPlaying > STALL_LIMIT_MS) {
+                    embedFails++;
+                    loadPlayer();
+                }
+            } else {
+                web.evaluateJavascript(FULLSCREEN_JS, null);
+                web.evaluateJavascript(CHECK_JS, new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String v) {
+                        if ("\"1\"".equals(v)) {
+                            fallbackStalls = 0;
+                        } else if (++fallbackStalls >= 4) {
+                            loadFallback();
+                        }
+                    }
+                });
+            }
+            handler.postDelayed(this, CHECK_EVERY_MS);
+        }
+    };
+
+    /** 网页里的播放器回报状态 */
+    class Bridge {
+        @JavascriptInterface
+        public void state(final String s) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if ("1".equals(s)) {                 // 正在播放
+                        lastPlaying = SystemClock.elapsedRealtime();
+                        embedFails = 0;
+                    } else if ("0".equals(s)) {          // 直播结束
+                        scheduleReload(30000);
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void error(final String code) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    // 不允许嵌入 / 播放器载入失败 → 改用 YouTube 手机网页
+                    embedFails = 2;
+                    loadFallback();
+                }
+            });
+        }
+    }
+
+    // ---------- 遥控器 ----------
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int k = e.getKeyCode();
+        switch (k) {
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+            case KeyEvent.KEYCODE_POWER:
+                return super.dispatchKeyEvent(e);   // 音量、电源照常
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_ESCAPE:
+                if (e.getAction() == KeyEvent.ACTION_UP) onBackTap();
+                return true;
+            default:
+                return true;   // 其他按键（换台、确定、方向键、暂停）全部忽略
+        }
+    }
+
+    /** 隐藏出口：4 秒内连按返回键 5 次，进入系统设置 */
+    private void onBackTap() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - firstBackTap > 4000) {
+            firstBackTap = now;
+            backTaps = 0;
+        }
+        backTaps++;
+        if (backTaps >= 5) {
+            backTaps = 0;
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (Exception ignored) {
+            }
+        } else if (backTaps >= 3) {
+            Toast.makeText(this, "再按 " + (5 - backTaps) + " 次返回键进入设置", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // ---------- 工具 ----------
+
+    private void hideSystemBars() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+    }
+
+    private String readAsset(String name) {
+        try {
+            InputStream in = getAssets().open(name);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            in.close();
+            return out.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+}

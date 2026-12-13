@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  #yt { position: fixed; top: 0; left: 0; width: 100%; height: 100%; border: 0; }
+</style>
+</head>
+<body>
+<!-- 播放频道「当前正在直播」的节目：直播重开、换了影片编号也会自动跟上 -->
+<iframe id="yt"
+  src="https://www.youtube.com/embed/live_stream?channel=__CHANNEL__&enablejsapi=1&autoplay=1&controls=0&rel=0&fs=0&disablekb=1&iv_load_policy=3&playsinline=1&origin=__ORIGIN__"
+  allow="autoplay; encrypted-media" allowfullscreen></iframe>
+
+<script>
+  var player = null, playing = false;
+
+  function report(fn, v) { try { Android[fn](String(v)); } catch (e) {} }
+
+  function kick() {
+    // 若有声自动播放被挡，先静音播放再打开声音
+    if (!playing && player) {
+      try {
+        player.mute(); player.playVideo();
+        setTimeout(function () { try { player.unMute(); player.setVolume(100); } catch (e) {} }, 1500);
+      } catch (e) {}
+    }
+  }
+
+  function onYouTubeIframeAPIReady() {
+    player = new YT.Player('yt', {
+      events: {
+        onReady: function () { player.playVideo(); setTimeout(kick, 5000); },
+        onStateChange: function (e) {
+          playing = (e.data === 1);
+          report('state', e.data);
+          if (e.data === 2 || e.data === 5) setTimeout(function () { player.playVideo(); }, 2000); // 被暂停就继续播
+        },
+        onError: function (e) { report('error', e.data); }
+      }
+    });
+  }
+
+  setTimeout(function () { if (typeof YT === 'undefined') report('error', 'noapi'); }, 20000);
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
