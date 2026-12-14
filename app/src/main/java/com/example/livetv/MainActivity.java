@@ -33,10 +33,14 @@ public class MainActivity extends Activity {
     // ===================== 设置区 =====================
     /** 无上师电视台 YouTube 直播频道 (Live SupremeMasterTV) */
     static final String CHANNEL_ID = "UC2dULJJ_G6TTNjsunSxP7ag";
+
+    /** 预设放大倍数（以左上角为中心放大，让左边的直排中文字幕变大）。
+     *  播放时可用遥控器「上」「下」键调整，会自动记住。 */
+    static final float DEFAULT_ZOOM = 1.5f;
     // =================================================
 
     static final String ORIGIN = "https://livetv.local";
-    static final String FALLBACK_URL = "https://m.youtube.com/channel/" + CHANNEL_ID + "/live";
+    static final String FALLBACK_URL = "https://m.youtube.com/watch?v=ZzWBpGwKoaI";
 
     static final long CHECK_EVERY_MS = 30000;   // 每 30 秒检查一次
     static final long STALL_LIMIT_MS = 90000;   // 超过 90 秒没在播放就重新载入
@@ -50,6 +54,8 @@ public class MainActivity extends Activity {
     private int embedFails = 0;
     private int fallbackStalls = 0;
     private long lastPlaying;
+
+    private float zoom;
 
     private int backTaps = 0;
     private long firstBackTap = 0;
@@ -70,7 +76,22 @@ public class MainActivity extends Activity {
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
 
+        zoom = getPreferences(MODE_PRIVATE).getFloat("zoom", DEFAULT_ZOOM);
         setupWebView();
+        showWebViewVersion();
+    }
+
+    /** 开启时在画面下方显示 WebView 版本，方便排查问题 */
+    private void showWebViewVersion() {
+        String ver = "未知";
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                android.content.pm.PackageInfo p = WebView.getCurrentWebViewPackage();
+                if (p != null) ver = p.versionName;
+            }
+        } catch (Exception ignored) {
+        }
+        Toast.makeText(this, "WebView 版本：" + ver, Toast.LENGTH_LONG).show();
     }
 
     @Override
@@ -147,7 +168,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (fallback) view.evaluateJavascript(FULLSCREEN_JS, null);
+                if (fallback) view.evaluateJavascript(fullscreenJs(), null);
             }
         });
 
@@ -201,7 +222,8 @@ public class MainActivity extends Activity {
         fallback = false;
         String html = readAsset("player.html")
                 .replace("__CHANNEL__", CHANNEL_ID)
-                .replace("__ORIGIN__", ORIGIN);
+                .replace("__ORIGIN__", ORIGIN)
+                .replace("__ZOOM__", String.valueOf(zoom));
         web.loadDataWithBaseURL(ORIGIN + "/", html, "text/html", "utf-8", null);
     }
 
@@ -232,12 +254,23 @@ public class MainActivity extends Activity {
             + "if(v.paused){try{v.play();}catch(e){}return '0';}"
             + "return '1';})()";
 
-    static final String FULLSCREEN_JS =
-            "(function(){var s=document.createElement('style');"
-            + "s.textContent='video{position:fixed!important;top:0!important;left:0!important;"
-            + "width:100vw!important;height:100vh!important;z-index:2147483647!important;"
-            + "background:#000!important;object-fit:contain!important}';"
-            + "document.head.appendChild(s);})()";
+    private String fullscreenJs() {
+        return "(function(){var s=document.getElementById('livetv-style');"
+                + "if(!s){s=document.createElement('style');s.id='livetv-style';document.head.appendChild(s);}"
+                + "s.textContent='video{position:fixed!important;top:0!important;left:0!important;"
+                + "width:100vw!important;height:100vh!important;z-index:2147483647!important;"
+                + "background:#000!important;object-fit:contain!important;"
+                + "-webkit-transform:scale(" + zoom + ")!important;transform:scale(" + zoom + ")!important;"
+                + "-webkit-transform-origin:0 0!important;transform-origin:0 0!important}';})()";
+    }
+
+    private void applyZoom() {
+        if (fallback) {
+            web.evaluateJavascript(fullscreenJs(), null);
+        } else {
+            web.evaluateJavascript("setZoom(" + zoom + ")", null);
+        }
+    }
 
     private final Runnable watchdog = new Runnable() {
         @Override
@@ -248,7 +281,7 @@ public class MainActivity extends Activity {
                     loadPlayer();
                 }
             } else {
-                web.evaluateJavascript(FULLSCREEN_JS, null);
+                web.evaluateJavascript(fullscreenJs(), null);
                 web.evaluateJavascript(CHECK_JS, new ValueCallback<String>() {
                     @Override
                     public void onReceiveValue(String v) {
@@ -305,13 +338,29 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_MUTE:
             case KeyEvent.KEYCODE_POWER:
                 return super.dispatchKeyEvent(e);   // 音量、电源照常
+            case KeyEvent.KEYCODE_DPAD_UP:
+                if (e.getAction() == KeyEvent.ACTION_UP) changeZoom(0.1f);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                if (e.getAction() == KeyEvent.ACTION_UP) changeZoom(-0.1f);
+                return true;
             case KeyEvent.KEYCODE_BACK:
             case KeyEvent.KEYCODE_ESCAPE:
                 if (e.getAction() == KeyEvent.ACTION_UP) onBackTap();
                 return true;
             default:
-                return true;   // 其他按键（换台、确定、方向键、暂停）全部忽略
+                return true;   // 其他按键（换台、确定、左右键、暂停）全部忽略
         }
+    }
+
+    /** 遥控器上下键调整放大倍数（1.0～3.0 倍） */
+    private void changeZoom(float delta) {
+        zoom = Math.round((zoom + delta) * 10f) / 10f;
+        if (zoom < 1.0f) zoom = 1.0f;
+        if (zoom > 3.0f) zoom = 3.0f;
+        getPreferences(MODE_PRIVATE).edit().putFloat("zoom", zoom).apply();
+        applyZoom();
+        Toast.makeText(this, "放大 " + zoom + " 倍", Toast.LENGTH_SHORT).show();
     }
 
     /** 隐藏出口：4 秒内连按返回键 5 次，进入系统设置 */
